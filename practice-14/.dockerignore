@@ -1,0 +1,12 @@
+node_modules/
+coverage/
+.env
+.env.*
+.git/
+.github/
+tests/
+docs/
+examples/
+tools/
+screenshots/
+*.log

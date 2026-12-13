@@ -1,0 +1,126 @@
+name: Quality
+
+on:
+  push:
+    branches: [main]
+    paths: ['practice-13/**', 'practice-14/**', '.github/workflows/quality.yml']
+  pull_request:
+    paths: ['practice-13/**', 'practice-14/**', '.github/workflows/quality.yml']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  release-check:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_DB: tip_tasks_test
+          POSTGRES_USER: tip_app
+          POSTGRES_PASSWORD: tip_ci_password
+        options: >-
+          --health-cmd "pg_isready -U tip_app -d tip_tasks_test"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 10
+        ports:
+          - 5432:5432
+    env:
+      DATABASE_URL: postgresql://tip_app:tip_ci_password@127.0.0.1:5432/tip_tasks_test
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: |
+            practice-13/package-lock.json
+            practice-14/package-lock.json
+      - name: PR13 quality gate
+        working-directory: practice-13
+        run: |
+          npm ci
+          npm run quality
+      - name: PR14 release gate
+        working-directory: practice-14
+        run: |
+          npm ci
+          npm run release:check
+      - name: Validate Dockerfile
+        working-directory: practice-14
+        run: docker build --check .
+
+  containers:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        shell: bash
+        working-directory: practice-14
+    env:
+      POSTGRES_PASSWORD: tip_compose_ci_password
+      COMPOSE_PROJECT_NAME: kr5-pr14
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+      - name: Build and start API and PostgreSQL
+        run: docker compose up --build --wait --wait-timeout 120
+      - name: Smoke test
+        run: npm run smoke
+      - name: Collect container and health evidence
+        run: |
+          evidence="$RUNNER_TEMP/kr5-evidence"
+          mkdir -p "$evidence"
+          {
+            echo '$ docker ps --filter label=com.docker.compose.project=kr5-pr14'
+            docker ps --filter label=com.docker.compose.project=kr5-pr14 \
+              --format 'table {{.Names}}\t{{.Image}}\t{{.Status}}\t{{.Ports}}'
+          } | tee "$evidence/docker-ps.txt"
+          test "$(docker ps -q --filter label=com.docker.compose.project=kr5-pr14 | wc -l)" -eq 2
+
+          headers="$RUNNER_TEMP/health-headers.txt"
+          response="$RUNNER_TEMP/health.json"
+          curl -fsS -D "$headers" -o "$response" http://127.0.0.1:5505/api/health
+          request_id=$(awk 'tolower($1)=="x-request-id:" {gsub(/\r/, "", $2); print $2}' "$headers")
+          test -n "$request_id"
+          jq -e '.data.status == "ok" and .data.uptimeSeconds >= 0 and .data.memory.rssBytes > 0' "$response" >/dev/null
+          entry=$(docker compose logs --no-log-prefix api |
+            jq -Rc --arg id "$request_id" 'fromjson? | select(.requestId == $id and .event == "http_request" and .status == 200 and .path == "/api/health")')
+          test -n "$entry"
+          {
+            echo '$ curl http://127.0.0.1:5505/api/health'
+            grep -Ei '^(HTTP/|x-request-id:)' "$headers" | tr -d '\r'
+            jq . "$response"
+            echo '$ docker compose logs --no-log-prefix api (matched request id)'
+            printf '%s\n' "$entry"
+          } | tee "$evidence/health-and-log.txt"
+      - name: Check persistence and readiness after restart
+        run: |
+          api=http://127.0.0.1:5505
+          created=$(curl -fsS -X POST "$api/api/tasks" -H 'Content-Type: application/json' \
+            -d '{"title":"Compose persistence","priority":"medium","categoryId":2}')
+          id=$(jq -er '.data.id' <<<"$created")
+          docker compose restart api
+          curl -fsS --retry 20 --retry-all-errors --retry-delay 1 --max-time 8 "$api/health/ready" >/dev/null
+          curl -fsS "$api/api/tasks/$id" |
+            jq -e --argjson id "$id" '.data.id == $id and .data.title == "Compose persistence"'
+          docker compose stop db
+          curl -fsS "$api/health/live" | jq -e '.status == "ok"'
+          test "$(curl -sS --max-time 8 -o "$RUNNER_TEMP/readiness.json" -w '%{http_code}' "$api/health/ready")" = 503
+          jq -e '.status == "not_ready"' "$RUNNER_TEMP/readiness.json"
+          docker compose start db
+          curl -fsS --retry 20 --retry-all-errors --retry-delay 1 --max-time 8 "$api/health/ready" | jq -e '.status == "ready"'
+      - name: Upload verification output
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: kr5-compose-evidence
+          path: ${{ runner.temp }}/kr5-evidence
+          if-no-files-found: warn
+      - name: Stop Compose
+        if: always()
+        run: docker compose down --volumes
